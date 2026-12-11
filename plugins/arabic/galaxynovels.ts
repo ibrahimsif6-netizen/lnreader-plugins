@@ -37,7 +37,7 @@ type ChaptersPack = {
 class GalaxyNovels implements Plugin.PluginBase {
   id = 'galaxynovels';
   name = 'Galaxy Novels';
-  version = '1.1.3';
+  version = '1.1.4';
   icon = 'src/ar/galaxynovels/icon.png';
   site = 'https://galaxynovels.com/';
 
@@ -192,6 +192,93 @@ class GalaxyNovels implements Plugin.PluginBase {
     return novels;
   }
 
+  /**
+   * Every chapter of a novel as the site's own manifest lists it, cached per
+   * novel path so a session pays for it once. Only the chapter-path repair
+   * below reads it.
+   */
+  private chapterLists = new Map<string, Promise<ChapterJSON[]>>();
+
+  private fetchChapterList(novelPath: string): Promise<ChapterJSON[]> {
+    const cached = this.chapterLists.get(novelPath);
+    if (cached) return cached;
+    const pending = (async () => {
+      const html = await this.fetchHtml(`${this.baseUrl}${novelPath}`);
+      const $ = loadCheerio(html);
+      const manifestUrl = $('[data-wor-chapters-container]').attr(
+        'data-manifest-url',
+      );
+      if (!manifestUrl) return [];
+      const manifest = await this.fetchJson<ChaptersManifest>(
+        manifestUrl.startsWith('http')
+          ? manifestUrl
+          : `${this.baseUrl}${manifestUrl}`,
+      );
+      if (!manifest?.pack_url) return [];
+      const pack = await this.fetchJson<ChaptersPack>(
+        manifest.pack_url.startsWith('http')
+          ? manifest.pack_url
+          : `${this.baseUrl}${manifest.pack_url}`,
+      );
+      if (!pack || !Array.isArray(pack.chapters)) return [];
+      const byId = new Map<number, ChapterJSON>();
+      for (const ch of pack.chapters) {
+        if (ch && ch.url) byId.set(ch.id, ch);
+      }
+      const liveTail = Array.isArray(manifest.live_tail)
+        ? manifest.live_tail
+        : [];
+      for (const ch of liveTail) {
+        if (ch && ch.url) byId.set(ch.id, ch);
+      }
+      return Array.from(byId.values());
+    })();
+    this.chapterLists.set(novelPath, pending);
+    pending.catch(() => this.chapterLists.delete(novelPath));
+    return pending;
+  }
+
+  /**
+   * The canonical path of the chapter a stored path points at. The app keeps
+   * whatever path a plugin returned, and an earlier version of this plugin
+   * returned `<novel>chapter-<post-id>/`, which the site answers with 404; a
+   * path can also lose its slug. The post id is matched first, then the
+   * chapter number, then the position.
+   */
+  private async resolveChapterPath(chapterPath: string): Promise<string> {
+    const novelMatch = chapterPath.match(/^(.*\/novel\/[^/]+\/)/);
+    const idMatch = chapterPath.match(/chapter-(\d+)/);
+    if (!novelMatch || !idMatch) return '';
+    const wanted = Number(idMatch[1]);
+    const chapters = await this.fetchChapterList(novelMatch[1]);
+    const hit =
+      chapters.find(ch => ch.id === wanted) ||
+      chapters.find(ch => Number(ch.number) === wanted) ||
+      chapters.find(ch => ch.position === wanted);
+    return hit ? this.toChapterPath(hit.url) : '';
+  }
+
+  /**
+   * The chapter page, repairing the path once when the site answers 404: a
+   * 404 means the stored path is not a chapter URL the site serves, so the
+   * canonical path is looked up and fetched instead of failing the chapter.
+   */
+  private async fetchChapterHtml(chapterPath: string): Promise<string> {
+    const res = await fetchApi(`${this.baseUrl}${chapterPath}`);
+    if (res.ok) {
+      return res.text();
+    }
+    if (res.status === 404) {
+      const canonical = await this.resolveChapterPath(chapterPath).catch(
+        () => '',
+      );
+      if (canonical && canonical !== chapterPath) {
+        return this.fetchHtml(`${this.baseUrl}${canonical}`);
+      }
+    }
+    throw new Error(`Could not reach site (${res.status})`);
+  }
+
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const url = `${this.baseUrl}${novelPath}`;
     const html = await this.fetchHtml(url);
@@ -289,8 +376,7 @@ class GalaxyNovels implements Plugin.PluginBase {
   }
 
   async parseChapter(chapterPath: string): Promise<string> {
-    const url = `${this.baseUrl}${chapterPath}`;
-    const html = await this.fetchHtml(url);
+    const html = await this.fetchChapterHtml(chapterPath);
     const $ = loadCheerio(html);
     // The page ships decoy and hidden elements that still carry text; drop
     // them first so a candidate that only has hidden text does not count as
