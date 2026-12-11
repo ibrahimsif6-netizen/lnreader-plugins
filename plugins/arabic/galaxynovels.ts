@@ -37,7 +37,7 @@ type ChaptersPack = {
 class GalaxyNovels implements Plugin.PluginBase {
   id = 'galaxynovels';
   name = 'Galaxy Novels';
-  version = '1.1.4';
+  version = '1.1.5';
   icon = 'src/ar/galaxynovels/icon.png';
   site = 'https://galaxynovels.com/';
 
@@ -78,19 +78,85 @@ class GalaxyNovels implements Plugin.PluginBase {
     return {
       name: ch.label + (ch.title ? `: ${ch.title}` : ''),
       path: this.toChapterPath(ch.url) || `${novelPath}chapter-${ch.id}/`,
-      chapterNumber: ch.position,
+      chapterNumber: this.chapterNumber(ch) ?? undefined,
       releaseTime: ch.date_iso?.split('T')[0] || '',
     };
+  }
+
+  /**
+   * The chapter number the site means, not the position it happens to store.
+   * A live_tail entry can carry a position counted from the start of the tail
+   * (1, 2, 3 …) instead of the chapter's real number, so the number in the
+   * chapter URL comes first, then the `number` field, then the label, and the
+   * position only for an entry that has nothing better.
+   */
+  private chapterNumber(ch: ChapterJSON): number | null {
+    const fromUrl =
+      typeof ch.url === 'string'
+        ? ch.url.match(/\/chapter-(\d+)(?:\/|$)/)
+        : null;
+    if (fromUrl) {
+      const number = Number(fromUrl[1]);
+      if (Number.isFinite(number)) return number;
+    }
+    if (ch.number !== undefined && ch.number !== null && ch.number !== '') {
+      const number = Number(ch.number);
+      if (Number.isFinite(number)) return number;
+    }
+    const fromLabel =
+      typeof ch.label === 'string' ? ch.label.match(/(\d+)\s*$/) : null;
+    if (fromLabel) return Number(fromLabel[1]);
+    if (typeof ch.position === 'number' && Number.isFinite(ch.position)) {
+      return ch.position;
+    }
+    return null;
+  }
+
+  /**
+   * The pack and the live tail as one list, oldest chapter first. Entries are
+   * merged the way the site's own reader does it, except that the tail is
+   * taken first: it holds the newest copy of a chapter, so a pack entry only
+   * fills in chapters the tail does not already carry, whether it repeats the
+   * same post id or the same chapter path under another id. The sort key is
+   * the chapter number, never the stored position, so a tail whose positions
+   * restart at 1 cannot scatter the newest chapters into the start of the
+   * list.
+   */
+  private mergeChapters(
+    packChapters: ChapterJSON[],
+    liveTail: ChapterJSON[],
+  ): ChapterJSON[] {
+    const merged: ChapterJSON[] = [];
+    const seenIds = new Set<number>();
+    const seenPaths = new Set<string>();
+    for (const ch of [...liveTail, ...packChapters]) {
+      if (!ch || typeof ch.id !== 'number' || !ch.url) continue;
+      const path = this.toChapterPath(ch.url);
+      if (seenIds.has(ch.id) || seenPaths.has(path)) continue;
+      seenIds.add(ch.id);
+      seenPaths.add(path);
+      merged.push(ch);
+    }
+    return merged.sort((a, b) => {
+      const aNumber = this.chapterNumber(a);
+      const bNumber = this.chapterNumber(b);
+      if (aNumber === null || bNumber === null) {
+        return aNumber === bNumber ? 0 : aNumber === null ? 1 : -1;
+      }
+      return aNumber - bNumber;
+    });
   }
 
   // The novel page only renders the latest 30 chapters (data-per-page="30")
   // and the data-index-url endpoint is currently empty, so the full list is
   // read from the static chapter manifest instead: the manifest points at a
   // pack file holding every chapter, plus a live_tail with the newest ones.
-  // The tail is merged over the pack the way the site's own reader does, so
-  // chapters published after the pack was generated are included. Anything
-  // missing or malformed here returns null so parseNovel falls back to the
-  // page-derived list instead of an empty chapter list.
+  // The tail is merged with the pack the way the site's own reader does, so
+  // chapters published after the pack was generated are included, and the
+  // list is ordered by chapter number because a tail entry's position is not
+  // always the chapter's real number (see chapterNumber). Anything missing or
+  // malformed here returns null so parseNovel falls back to the page-derived
+  // list instead of an empty chapter list.
   private async fetchManifestChapters(
     manifestUrl: string | undefined,
     novelPath: string,
@@ -109,20 +175,12 @@ class GalaxyNovels implements Plugin.PluginBase {
       const pack = await this.fetchJson<ChaptersPack>(packEndpoint);
       if (!pack || !Array.isArray(pack.chapters)) return null;
 
-      const byId = new Map<number, ChapterJSON>();
-      for (const ch of pack.chapters) {
-        if (ch && typeof ch.id === 'number' && ch.url) byId.set(ch.id, ch);
-      }
       const liveTail = Array.isArray(manifest.live_tail)
         ? manifest.live_tail
         : [];
-      for (const ch of liveTail) {
-        if (ch && typeof ch.id === 'number' && ch.url) byId.set(ch.id, ch);
-      }
-
-      const merged = Array.from(byId.values())
-        .filter(ch => typeof ch.position === 'number')
-        .sort((a, b) => a.position - b.position);
+      const merged = this.mergeChapters(pack.chapters, liveTail).filter(
+        ch => this.chapterNumber(ch) !== null,
+      );
       if (merged.length === 0) return null;
 
       return merged.map(ch => this.toChapterItem(ch, novelPath));
@@ -221,17 +279,10 @@ class GalaxyNovels implements Plugin.PluginBase {
           : `${this.baseUrl}${manifest.pack_url}`,
       );
       if (!pack || !Array.isArray(pack.chapters)) return [];
-      const byId = new Map<number, ChapterJSON>();
-      for (const ch of pack.chapters) {
-        if (ch && ch.url) byId.set(ch.id, ch);
-      }
       const liveTail = Array.isArray(manifest.live_tail)
         ? manifest.live_tail
         : [];
-      for (const ch of liveTail) {
-        if (ch && ch.url) byId.set(ch.id, ch);
-      }
-      return Array.from(byId.values());
+      return this.mergeChapters(pack.chapters, liveTail);
     })();
     this.chapterLists.set(novelPath, pending);
     pending.catch(() => this.chapterLists.delete(novelPath));
