@@ -21,9 +21,11 @@ import { defaultCover } from '@libs/defaultCover';
  * WebView CookieManager), so later plain fetches carry it too.
  *
  * `fetchViaWebview` is only injected by app builds that ship the hidden WebView
- * host, so it is feature-detected: this plugin fetches plainly first, retries the
- * same URL in the WebView when Cloudflare answers with a check, and only reports
- * an error when neither path gets the page.
+ * host, so it is feature-detected. It is asked for a plain Chrome-on-Android
+ * user agent, because the app's default is the WebView's own agent and this
+ * site's firewall refuses that. Once the WebView has read a page the plugin
+ * keeps using it for the rest of the session: cf_clearance only counts for the
+ * user agent that earned it, so the plain fetch stays blocked here.
  */
 const SITE = 'https://novelsparadise.site';
 const READER = '/np-light';
@@ -32,6 +34,32 @@ const READER = '/np-light';
 const WEBVIEW_TIMEOUT_MS = 45000;
 /** Let the page finish painting after the selector appears. */
 const WEBVIEW_SETTLE_MS = 300;
+
+/**
+ * The user agent the hidden WebView presents. LNReader's default is the WebView's
+ * own agent (`getUserAgentSync`, the string carrying the "; wv" token that marks
+ * an embedded WebView), and this site's firewall refuses that. This is the
+ * reduced form Chrome on Android sends itself, where the OS version and model are
+ * frozen to "Android 10" and "K"; 159 is the current Chrome for Android stable.
+ */
+const WEBVIEW_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36';
+
+/**
+ * Cloudflare's own pages. Waiting on one of these as well as the parser's
+ * selector ends the WebView wait at a block page instead of running the timeout
+ * out and reporting a slow page.
+ */
+const BLOCK_PAGE = '#challenge-form, #cf-error-details, .cf-error-details';
+
+/** Markers only Cloudflare's block and challenge pages carry. */
+const BLOCK_PAGE_MARKERS = [
+  'id="challenge-form"',
+  'id="cf-error-details"',
+  'class="cf-error-details',
+  'id="challenge-body-text"',
+  'Why have I been blocked',
+];
 
 /** The element the parser needs on each page type, used as the WebView wait. */
 const LIST_READY = 'article.series-card';
@@ -53,13 +81,20 @@ const CHALLENGE_TITLES = [
 const NO_WEBVIEW_HINT =
   'Cloudflare is blocking Novels Paradise and this LNReader build has no WebView fetch. Update the app, then retry.';
 
-const WEBVIEW_HINT =
-  'Novels Paradise is behind a Cloudflare check that the app WebView could not pass. Open https://novelsparadise.site in the app browser once, wait for the site itself to load, then retry.';
+const BLOCKED_HINT =
+  'Cloudflare is blocking Novels Paradise inside the app WebView as well: it served its own block page, so the site is refusing this app rather than asking for a check to be passed.';
+
+const TIMEOUT_HINT =
+  'The app WebView loaded Novels Paradise but the page did not show the content the plugin reads in time.';
+
+const WEBVIEW_HINT = 'The app WebView could not read Novels Paradise.';
 
 type WebviewFetchOptions = {
   waitForSelector?: string;
   timeoutMs?: number;
   settleMs?: number;
+  /** Honoured by the app's hidden WebView host; the plugins-repo type predates it. */
+  userAgent?: string;
 };
 
 type WebviewFetchResult = {
@@ -98,7 +133,14 @@ class NovelsParadise implements Plugin.PluginBase {
   name = 'Novels Paradise';
   icon = 'multisrc/lightnovelwp/novelsparadise/icon.png';
   site = SITE + '/';
-  version = '2.1.0';
+  version = '2.1.1';
+
+  /**
+   * Set once the hidden WebView has read a page from this site. From then on
+   * pages go straight there: cf_clearance is tied to the user agent that earned
+   * it, and the plain fetch carries the app's own agent, so it keeps getting 403.
+   */
+  private preferWebview = false;
 
   /** Absolute URL for a src/href the site returned relative. */
   private absolute(url?: string): string {
@@ -136,12 +178,18 @@ class NovelsParadise implements Plugin.PluginBase {
     return (url.split('://')[1] || '').split('/')[0].replace(/^www\./i, '');
   }
 
+  /** The <title> of a page, trimmed, or an empty string. */
+  private pageTitle(html: string): string {
+    return (html.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] || '').trim();
+  }
+
   private isChallenge(html: string, status: number, mitigated: string | null) {
     if (mitigated === 'challenge' || mitigated === 'block') return true;
     if (status === 403 || status === 503) return true;
-    const title = (html.match(/<title[^>]*>([^<]*)<\/title>/i)?.[1] || '')
-      .trim()
-      .toLowerCase();
+    if (BLOCK_PAGE_MARKERS.some(marker => html.indexOf(marker) !== -1)) {
+      return true;
+    }
+    const title = this.pageTitle(html).toLowerCase();
     if (!title) return false;
     return CHALLENGE_TITLES.some(name => title.includes(name));
   }
@@ -186,51 +234,79 @@ class NovelsParadise implements Plugin.PluginBase {
   }
 
   /**
-   * The page at `url` as HTML. A plain fetch is tried first, because it is cheap
-   * and carries the cf_clearance cookie once the WebView has earned one. When
-   * Cloudflare answers with a check, the same URL is rendered in the app's
-   * hidden WebView and the HTML it returns is used, ready to be parsed the same
-   * way. An error is raised only when neither path gets the page.
+   * The page at `url` as HTML. The plain fetch is only tried until the WebView
+   * has shown it is the path that works here; after that pages are read in the
+   * WebView directly, because the cf_clearance it earns does not cover the app's
+   * own user agent.
    */
   private async fetchHtml(url: string, ready: string): Promise<string> {
+    if (this.preferWebview) {
+      return this.fetchInWebview(url, ready);
+    }
+
     const direct = await this.fetchDirect(url);
     if (direct.ok) return direct.html;
 
+    const html = await this.fetchInWebview(url, ready, direct);
+    this.preferWebview = true;
+    return html;
+  }
+
+  /**
+   * The page at `url` rendered in the app's hidden WebView with the Chrome user
+   * agent above and the parser's selector as the ready signal, which a Cloudflare
+   * page also satisfies so the wait ends there. A block page, a timeout and an
+   * empty page each get their own error, so the reader can tell them apart.
+   */
+  private async fetchInWebview(
+    url: string,
+    ready: string,
+    plain?: { blocked: boolean; reason: string },
+  ): Promise<string> {
     const viaWebview = getWebviewFetch();
     if (!viaWebview) {
+      if (!plain) throw new Error(NO_WEBVIEW_HINT);
       throw new Error(
-        direct.blocked
-          ? `${NO_WEBVIEW_HINT} (${direct.reason}.)`
-          : `Could not reach Novels Paradise: ${direct.reason}.`,
+        plain.blocked
+          ? `${NO_WEBVIEW_HINT} (${plain.reason}.)`
+          : `Could not reach Novels Paradise: ${plain.reason}.`,
       );
     }
 
-    let html = '';
-    let failure = '';
+    const details = plain ? ` Plain request: ${plain.reason}.` : '';
+    let result: WebviewFetchResult | undefined;
     try {
-      const result = await viaWebview(url, {
-        waitForSelector: ready,
+      result = await viaWebview(url, {
+        waitForSelector: `${ready}, ${BLOCK_PAGE}`,
         timeoutMs: WEBVIEW_TIMEOUT_MS,
         settleMs: WEBVIEW_SETTLE_MS,
+        userAgent: WEBVIEW_USER_AGENT,
       });
-      html = result && typeof result.html === 'string' ? result.html : '';
-      if (!html) {
-        failure = 'the WebView returned an empty page';
-      } else if (this.isChallenge(html, 200, null)) {
-        html = '';
-        failure = 'the WebView still got the Cloudflare check';
-      }
     } catch (error) {
-      html = '';
-      failure = 'the WebView request failed (' + reasonOf(error) + ')';
+      const reason = reasonOf(error);
+      throw new Error(
+        /timed out/i.test(reason)
+          ? `${TIMEOUT_HINT} (nothing matched ${ready} within ${
+              WEBVIEW_TIMEOUT_MS / 1000
+            }s).${details}`
+          : `${WEBVIEW_HINT} (${reason}).${details}`,
+      );
     }
-    if (html) return html;
 
-    throw new Error(
-      `${
-        direct.blocked ? WEBVIEW_HINT : 'Could not reach Novels Paradise.'
-      } Plain request: ${direct.reason}. WebView: ${failure}.`,
-    );
+    const html = result && typeof result.html === 'string' ? result.html : '';
+    if (!html) {
+      throw new Error(
+        `${WEBVIEW_HINT} (the WebView returned an empty page).${details}`,
+      );
+    }
+    if (this.isChallenge(html, 200, null)) {
+      throw new Error(
+        `${BLOCKED_HINT} (page title: ${
+          this.pageTitle(html) || 'none'
+        }).${details}`,
+      );
+    }
+    return html;
   }
 
   /**
