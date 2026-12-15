@@ -1,11 +1,12 @@
 import { load } from 'cheerio';
-import { fetchApi } from '@libs/fetch';
+import * as fetchLib from '@libs/fetch';
 import { Plugin } from '@/types/plugin';
 import { NovelStatus } from '@libs/novelStatus';
 import { defaultCover } from '@libs/defaultCover';
 
 /**
- * Novels Paradise: rewritten for the site's "np-light" reader.
+ * Novels Paradise: the site's "np-light" reader, read through the app's WebView
+ * when Cloudflare stands in the way.
  *
  * The old lightnovelwp-theme routes are gone: https://novelsparadise.site/series/
  * answers 404 and the whole catalogue moved under /np-light/. The listing is now
@@ -13,33 +14,91 @@ import { defaultCover } from '@libs/defaultCover';
  * `.chapter-list a.chapter-row`, and the chapter text `.chapter-content`.
  *
  * The site also sits behind a Cloudflare managed challenge: a plain HTTP request
- * gets 403 with the "Just a moment..." page. Nothing in a plugin can solve that
- * challenge. The app's WebView can, and LNReader's HTTP client shares Android's
- * WebView cookie jar (WebViewCookieJar.kt in the app), so opening the source
- * once in the WebView stores cf_clearance and later fetches carry it.
+ * is answered with 403 and the "Just a moment..." page. A plugin cannot solve
+ * that challenge by itself. The app can: `fetchViaWebview` renders the URL in a
+ * hidden same-origin WebView, which passes the check the way a browser does, and
+ * the cf_clearance cookie it earns lands in the app's cookie jar (Android's
+ * WebView CookieManager), so later plain fetches carry it too.
+ *
+ * `fetchViaWebview` is only injected by app builds that ship the hidden WebView
+ * host, so it is feature-detected: this plugin fetches plainly first, retries the
+ * same URL in the WebView when Cloudflare answers with a check, and only reports
+ * an error when neither path gets the page.
  */
 const SITE = 'https://novelsparadise.site';
 const READER = '/np-light';
 
+/** How long the hidden WebView may take to show a page (the reference plugins use 45s). */
+const WEBVIEW_TIMEOUT_MS = 45000;
+/** Let the page finish painting after the selector appears. */
+const WEBVIEW_SETTLE_MS = 300;
+
+/** The element the parser needs on each page type, used as the WebView wait. */
+const LIST_READY = 'article.series-card';
+const NOVEL_READY = 'article.series-page';
+const CHAPTER_READY = '.chapter-content';
+
 /** Titles Cloudflare serves instead of the site when it refuses a request. */
 const CHALLENGE_TITLES = [
   'just a moment...',
+  'one moment...',
   'attention required! | cloudflare',
   'sorry, you have been blocked',
   'checking your browser',
   'bot verification',
   'access denied',
+  'redirecting...',
 ];
 
-const CHALLENGE_HINT =
-  'Cloudflare is blocking Novels Paradise (403). Open this source in the app WebView once, wait until the site itself loads, then come back and retry.';
+const NO_WEBVIEW_HINT =
+  'Cloudflare is blocking Novels Paradise and this LNReader build has no WebView fetch. Update the app, then retry.';
+
+const WEBVIEW_HINT =
+  'Novels Paradise is behind a Cloudflare check that the app WebView could not pass. Open https://novelsparadise.site in the app browser once, wait for the site itself to load, then retry.';
+
+type WebviewFetchOptions = {
+  waitForSelector?: string;
+  timeoutMs?: number;
+  settleMs?: number;
+};
+
+type WebviewFetchResult = {
+  ok: boolean;
+  url?: string;
+  title?: string;
+  html: string;
+};
+
+type WebviewFetch = (
+  url: string,
+  options?: WebviewFetchOptions,
+) => Promise<WebviewFetchResult>;
+
+/** A plain request either gave the page or did not, and says why. */
+type DirectFetch =
+  { ok: true; html: string } | { ok: false; blocked: boolean; reason: string };
+
+/**
+ * The app injects `fetchViaWebview` into `require('@libs/fetch')` in builds that
+ * ship the hidden WebView host; older builds have no such export. It is read off
+ * the module object rather than imported by name, so that this plugin still
+ * loads (and this file still type-checks) where the export is missing.
+ */
+const getWebviewFetch = (): WebviewFetch | undefined => {
+  const lib = fetchLib as unknown as { fetchViaWebview?: WebviewFetch };
+  const candidate = lib.fetchViaWebview;
+  return typeof candidate === 'function' ? candidate : undefined;
+};
+
+const reasonOf = (error: unknown): string =>
+  error instanceof Error && error.message ? error.message : String(error);
 
 class NovelsParadise implements Plugin.PluginBase {
   id = 'novelsparadise';
   name = 'Novels Paradise';
   icon = 'multisrc/lightnovelwp/novelsparadise/icon.png';
   site = SITE + '/';
-  version = '2.0.0';
+  version = '2.1.0';
 
   /** Absolute URL for a src/href the site returned relative. */
   private absolute(url?: string): string {
@@ -87,12 +146,31 @@ class NovelsParadise implements Plugin.PluginBase {
     return CHALLENGE_TITLES.some(name => title.includes(name));
   }
 
-  private async fetchHtml(url: string): Promise<string> {
-    const res = await fetchApi(url);
+  /**
+   * One plain request. A Cloudflare check is reported back instead of thrown so
+   * the caller can retry the same URL in the WebView; every other failure is
+   * thrown as before.
+   */
+  private async fetchDirect(url: string): Promise<DirectFetch> {
+    let res: Response;
+    try {
+      res = await fetchLib.fetchApi(url);
+    } catch (error) {
+      return {
+        ok: false,
+        blocked: false,
+        reason: 'the request failed (' + reasonOf(error) + ')',
+      };
+    }
+
     const html = await res.text();
     const mitigated = res.headers?.get ? res.headers.get('cf-mitigated') : null;
     if (this.isChallenge(html, res.status, mitigated)) {
-      throw new Error(CHALLENGE_HINT);
+      return {
+        ok: false,
+        blocked: true,
+        reason: `Cloudflare answered ${res.status}`,
+      };
     }
     if (!res.ok) {
       throw new Error(`Could not reach site (${res.status}).`);
@@ -104,7 +182,55 @@ class NovelsParadise implements Plugin.PluginBase {
         `The site redirected to ${finalUrl}. Novels Paradise may have moved to a new domain.`,
       );
     }
-    return html;
+    return { ok: true, html };
+  }
+
+  /**
+   * The page at `url` as HTML. A plain fetch is tried first, because it is cheap
+   * and carries the cf_clearance cookie once the WebView has earned one. When
+   * Cloudflare answers with a check, the same URL is rendered in the app's
+   * hidden WebView and the HTML it returns is used, ready to be parsed the same
+   * way. An error is raised only when neither path gets the page.
+   */
+  private async fetchHtml(url: string, ready: string): Promise<string> {
+    const direct = await this.fetchDirect(url);
+    if (direct.ok) return direct.html;
+
+    const viaWebview = getWebviewFetch();
+    if (!viaWebview) {
+      throw new Error(
+        direct.blocked
+          ? `${NO_WEBVIEW_HINT} (${direct.reason}.)`
+          : `Could not reach Novels Paradise: ${direct.reason}.`,
+      );
+    }
+
+    let html = '';
+    let failure = '';
+    try {
+      const result = await viaWebview(url, {
+        waitForSelector: ready,
+        timeoutMs: WEBVIEW_TIMEOUT_MS,
+        settleMs: WEBVIEW_SETTLE_MS,
+      });
+      html = result && typeof result.html === 'string' ? result.html : '';
+      if (!html) {
+        failure = 'the WebView returned an empty page';
+      } else if (this.isChallenge(html, 200, null)) {
+        html = '';
+        failure = 'the WebView still got the Cloudflare check';
+      }
+    } catch (error) {
+      html = '';
+      failure = 'the WebView request failed (' + reasonOf(error) + ')';
+    }
+    if (html) return html;
+
+    throw new Error(
+      `${
+        direct.blocked ? WEBVIEW_HINT : 'Could not reach Novels Paradise.'
+      } Plain request: ${direct.reason}. WebView: ${failure}.`,
+    );
   }
 
   /**
@@ -158,13 +284,14 @@ class NovelsParadise implements Plugin.PluginBase {
     const section = showLatestNovels ? '/series-list/' : '/trending/';
     const html = await this.fetchHtml(
       `${SITE}${READER}${section}?page=${pageNo}`,
+      LIST_READY,
     );
     return this.parseCards(html);
   }
 
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     const path = this.normalizePath(novelPath);
-    const html = await this.fetchHtml(SITE + path);
+    const html = await this.fetchHtml(SITE + path, NOVEL_READY);
     const $ = load(html);
 
     const article = $('article.series-page').first();
@@ -262,7 +389,7 @@ class NovelsParadise implements Plugin.PluginBase {
 
   async parseChapter(chapterPath: string): Promise<string> {
     const path = this.pathOf(chapterPath);
-    const html = await this.fetchHtml(SITE + path);
+    const html = await this.fetchHtml(SITE + path, CHAPTER_READY);
     const $ = load(html);
 
     // The text lives in `.chapter-content` inside `article.reader`. The rest of
@@ -276,7 +403,6 @@ class NovelsParadise implements Plugin.PluginBase {
 
     content.find('script, style, noscript, iframe, ins, form').remove();
 
-    const pageUrl = SITE + path;
     content.find('img').each((_, el) => {
       const img = $(el);
       let src = img.attr('src');
@@ -336,6 +462,7 @@ class NovelsParadise implements Plugin.PluginBase {
       `${SITE}${READER}/search/?q=${encodeURIComponent(
         searchTerm,
       )}&page=${page}`,
+      LIST_READY,
     );
     return this.parseCards(html);
   }
